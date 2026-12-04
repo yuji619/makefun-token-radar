@@ -14,7 +14,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
+import { boardIssue, boardStats, buildRadar, dataScript, modelSummary, parseSnapshot } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -73,6 +73,67 @@ if (!dashFiles.includes('index.html') || !dashFiles.some((f) => f.endsWith('.css
   process.stderr.write('token radar: dashboard/ needs index.html and at least one .css and one .js file\n');
   process.exit(1);
 }
+
+/** A byte count in human words, for the run's own log and its size errors. */
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} bytes`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+/** The dashboard's and screenshots' bytes, so an oversize output fails here with a plain message. */
+function outputBytes(outDir: string): { dashboard: number; screenshots: number } {
+  let dashboard = 0;
+  let screenshots = 0;
+  for (const name of readdirSync(join(outDir, 'dashboard'))) {
+    const p = join(outDir, 'dashboard', name);
+    if (statSync(p).isFile()) dashboard += statSync(p).size;
+  }
+  for (const name of readdirSync(join(outDir, 'screenshots'))) {
+    const p = join(outDir, 'screenshots', name);
+    if (statSync(p).isFile()) screenshots += statSync(p).size;
+  }
+  return { dashboard, screenshots };
+}
+
+/**
+ * Re-read the written board and confirm it is the board the model built, and that the
+ * dashboard's page can load its data. A partial write, a truncated file, or a page that
+ * never references its data would otherwise ship silently and fail only at the scorer.
+ */
+function verifyOutput(outDir: string, expectedRows: number): string | null {
+  const boardPath = join(outDir, 'board.json');
+  const dataPath = join(outDir, 'data.js');
+  const dossierPath = join(outDir, 'dossier.json');
+  const indexPath = join(outDir, 'dashboard', 'index.html');
+  if (!existsSync(boardPath)) return 'board.json is missing after write';
+  if (!existsSync(dataPath)) return 'data.js is missing after write';
+  if (!existsSync(dossierPath)) return 'dossier.json is missing after write';
+  if (!existsSync(indexPath)) return 'dashboard/index.html is missing after write';
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(boardPath, 'utf8'));
+  } catch {
+    return 'board.json is not JSON after write';
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return 'board.json is not an object after write';
+  const rows = (parsed as Record<string, unknown>).rows;
+  if (!Array.isArray(rows)) return 'board.json has no rows array after write';
+  if (rows.length !== expectedRows) return `board.json holds ${rows.length} rows, expected ${expectedRows}`;
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i] as Record<string, unknown>;
+    if (r.rank !== i + 1) return `board.json row ${i} has rank ${String(r.rank)}, expected ${i + 1}`;
+  }
+  const dataText = readFileSync(dataPath, 'utf8');
+  if (!dataText.startsWith('window.RADAR=')) return 'data.js does not start with window.RADAR= after write';
+  const indexText = readFileSync(indexPath, 'utf8');
+  if (!indexText.includes('data.js')) return 'dashboard/index.html never references data.js after write';
+  const dossierBytes = statSync(dossierPath).size;
+  if (dossierBytes <= 0) return 'dossier.json is empty after write';
+  if (dossierBytes > 1_572_864) return `dossier.json is ${formatBytes(dossierBytes)}, past the 1.5 MiB cap`;
+  return null;
+}
+
 const shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));
 if (shots.length < 3) {
   process.stderr.write(`token radar: screenshots/ holds ${shots.length} image${shots.length === 1 ? '' : 's'}: hand in 3, the board, a detail view and a filtered view\n`);
@@ -88,7 +149,27 @@ for (const name of shots) {
 // The dossier is written last: the scorer rebuilds it from this /output and compares bytes.
 writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: DASHBOARD_CAPS }));
 
+// Verify the written output before claiming the run worked, and refuse an oversize
+// dashboard or screenshot set here instead of letting the scorer refuse the board.
+const verifyIssue = verifyOutput(out, board.length);
+if (verifyIssue !== null) {
+  process.stderr.write(`token radar: the written output fails its own check: ${verifyIssue}\n`);
+  process.exit(1);
+}
+const bytes = outputBytes(out);
+if (bytes.dashboard > DASHBOARD_CAPS.max_bytes) {
+  process.stderr.write(`token radar: dashboard/ is ${formatBytes(bytes.dashboard)}, past the ${formatBytes(DASHBOARD_CAPS.max_bytes)} cap\n`);
+  process.exit(1);
+}
+if (bytes.screenshots > SCREENSHOT_CAPS.max_bytes * SCREENSHOT_CAPS.max) {
+  process.stderr.write(`token radar: screenshots/ is ${formatBytes(bytes.screenshots)}, past the ${formatBytes(SCREENSHOT_CAPS.max_bytes * SCREENSHOT_CAPS.max)} cap\n`);
+  process.exit(1);
+}
+
+const stats = boardStats(board);
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
-    `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (${dashFiles.length} files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
+    `token radar: model ${modelSummary()}\n` +
+    `token radar: board top $${stats.topValue.toLocaleString('en-US')}, median $${stats.medianValue.toLocaleString('en-US')}, bottom $${stats.bottomValue.toLocaleString('en-US')}; ${stats.watchlistRows} of ${stats.rows} rows on the watchlist\n` +
+    `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (${dashFiles.length} files, ${formatBytes(bytes.dashboard)}), ${join(out, 'screenshots')} (${shots.length} images, ${formatBytes(bytes.screenshots)}) and ${join(out, 'dossier.json')}\n`,
 );
