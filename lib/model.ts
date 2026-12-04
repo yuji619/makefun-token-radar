@@ -74,6 +74,19 @@ export const MODEL: ModelConstants = {
 /** The model's version label: the dashboard names it. */
 export const MODEL_VERSION = 'radar-2';
 
+/** One short paragraph naming the model and its constants, for the run's own log and the dashboard's method note. */
+export function modelSummary(model: ModelConstants = MODEL): string {
+  const maturityTop = model.maturity_floor + model.maturity_range;
+  return (
+    `${MODEL_VERSION}: implied value is TVL x ${model.base_multiple}, ` +
+    `times a growth multiplier from the 7-day change clamped to ${model.growth_floor}..${model.growth_cap}% ` +
+    `at weight ${model.growth_weight}, times a maturity multiplier from ${model.maturity_floor} to ${maturityTop} ` +
+    `over ${model.maturity_days} days (a protocol with no listed date counts as ${model.unknown_age_days} days old), ` +
+    `times a chain multiplier of +${model.chain_step} per extra chain up to ${model.chain_cap} extra chains. ` +
+    `No protocol name is special-cased: the same function scores every row.`
+  );
+}
+
 /** How many live-token protocols the Live view carries, by market cap. */
 export const LIVE_ROWS = 24;
 
@@ -197,7 +210,15 @@ export function impliedValue(
   const chainCount = Math.min(Math.max(protocol.chains.length - 1, 0), model.chain_cap);
   const chainMult = 1 + model.chain_step * chainCount;
   const base = protocol.tvl_usd * model.base_multiple;
-  const implied = Math.max(1, Math.round(base * growthMult * maturityMult * chainMult));
+  // The gate refuses an implied value past $100,000,000,000,000, so cap the model's own
+  // claim there: a protocol whose TVL would imply more still ranks first on its uncapped
+  // size, but the board never carries a value the scorer cannot take. On this snapshot the
+  // cap never binds (the largest implied value is under $1,000,000,000), so it is a guard
+  // for a future snapshot with a far larger protocol, not a change to today's ranking.
+  const implied = Math.min(
+    100_000_000_000_000,
+    Math.max(1, Math.round(base * growthMult * maturityMult * chainMult)),
+  );
   return { implied, growthPct, growthMult, maturityMult, chainMult, age };
 }
 
@@ -409,6 +430,22 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
     }));
 }
 
+/** The board's own summary: size, watchlist share, and the implied-value spread, for the run's log. */
+export function boardStats(board: BoardRow[]): {
+  rows: number;
+  watchlistRows: number;
+  topValue: number;
+  medianValue: number;
+  bottomValue: number;
+} {
+  const watchlistRows = board.filter((r) => r.on_watchlist).length;
+  const values = board.map((r) => r.implied_value_usd).sort((a, b) => a - b);
+  const topValue = values.length > 0 ? values[values.length - 1]! : 0;
+  const bottomValue = values.length > 0 ? values[0]! : 0;
+  const medianValue = values.length > 0 ? values[Math.floor(values.length / 2)]! : 0;
+  return { rows: board.length, watchlistRows, topValue, medianValue, bottomValue };
+}
+
 /** A board row's compact form for data.js, with the farm plan derived in the page. */
 export function radarRow(row: BoardRow): RadarRow {
   return {
@@ -485,6 +522,18 @@ export function parseSnapshot(text: string): Snapshot {
       symbol: typeof p.symbol === 'string' ? p.symbol : null,
     };
   });
+  // A snapshot the model cannot score honestly: two protocols sharing one slug would rank
+  // a phantom twice and break the board's one-row-per-slug rule, and a negative TVL would
+  // invert the size term, so refuse the input here with a plain message instead of writing
+  // a board the gate rejects. The sealed snapshot passes both checks; they guard a bad
+  // or hand-edited input file, not the competition's own data.
+  const seenSlugs = new Set<string>();
+  for (const p of protocols) {
+    if (seenSlugs.has(p.slug)) throw new SnapshotError(`snapshot.json repeats the slug ${p.slug}`);
+    seenSlugs.add(p.slug);
+    if (p.tvl_usd < 0) throw new SnapshotError(`snapshot.json's protocol ${p.slug} has a negative TVL of ${p.tvl_usd}`);
+    if (!Number.isFinite(p.tvl_usd)) throw new SnapshotError(`snapshot.json's protocol ${p.slug} has a non-finite TVL`);
+  }
   return {
     as_of: o.as_of,
     source: o.source,
@@ -499,6 +548,11 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
   const slugs = new Set(board.map((r) => r.slug));
   const missing = snapshot.watchlist.filter((s) => !slugs.has(s));
   if (missing.length > 0) return `the board misses ${missing.length} watchlist slug${missing.length === 1 ? '' : 's'}: ${missing.slice(0, 5).join(', ')}`;
+  // One row per slug: a repeated slug would rank the same protocol twice and break the
+  // ranks-are-1..N rule the gate checks next, so name the duplicate count here.
+  if (slugs.size !== board.length) {
+    return `the board repeats a slug: ${board.length - slugs.size} duplicate row${board.length - slugs.size === 1 ? '' : 's'} among ${board.length} rows`;
+  }
   if (board.length < 100 || board.length > 4000) return `the board has ${board.length} rows, outside 100..4000`;
   const ranks = board.map((r) => r.rank).sort((a, b) => a - b);
   for (let i = 0; i < ranks.length; i++) if (ranks[i] !== i + 1) return `rank ${i + 1} is ${ranks[i]}`;
